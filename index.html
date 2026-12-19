@@ -20,7 +20,7 @@ room: true
       <p class="status"><span class="dot" aria-hidden="true"></span>Open to systems roles, from embedded to kernel</p>
       <p>Systems programmer. Working on operating system internals, memory allocators, network stacks and the performance critical code underneath everything else.</p>
     </div>
-    <a class="btn btn-orange" href="#work" data-nav="work">View my work <span class="arrow">[ &rarr; ]</span></a>
+    <a class="btn btn-accent" href="#work" data-nav="work">View my work <span class="arrow">[ &rarr; ]</span></a>
   </div>
 
   <p class="copyright">&copy; {{ 'now' | date: "%Y" }} Edoardo Quinto</p>
@@ -179,7 +179,7 @@ anomaly none in last 200 samples
   </div>
 </div>
 
-<!-- Data for the monitor and the LED matrix in the room (plain JSON, edit freely) -->
+<!-- Text shown on the monitor and on the little robot's face in the room (plain JSON, edit freely) -->
 <script type="application/json" id="room-config">
 {
   "terminalTitle": "tty0 - edoardo@room",
@@ -195,6 +195,6 @@ anomaly none in last 200 samples
     "ok  all tests passed",
     "$ _"
   ],
-  "matrixText": "STAY SYSTEMS!"
+  "robotText": "HELLO!"
 }
 </script>

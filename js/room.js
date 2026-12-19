@@ -1,6 +1,6 @@
 // The interactive 3D room (three.js).  Used by app.js:
 //
-//   const room = await startRoom({ canvas, base, terminal, terminalTitle, matrixText, theme, onProgress, onHover, onPick, onFrame });
+//   const room = await startRoom({ canvas, base, terminal, terminalTitle, robotText, theme, onProgress, onHover, onPick, onFrame });
 //   room.focus('projects'); room.overview(); room.setTheme('day'); room.setHover('blog'); room.setViewShift(260);
 //
 // Two ways to show the room (picked automatically):
@@ -8,7 +8,7 @@
 //    lighting, shadows, ambient occlusion and glow into one texture atlas per theme, so the room is drawn UNLIT from
 //    that texture and matches the Blender render. Day <-> night cross-fades between the two atlases.
 //  * LIVE (preview only): no baked files -> simple real-time lights + shadows.
-// Only the monitor terminal and the LED matrix are live (animated canvases).
+// Live (animated) parts: the three screens (terminal, training dashboard, robot face) and the neural network overlay (js/network.js).
 
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -19,14 +19,19 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { createNetwork } from './network.js';
 
 // ---------------------------------------------------------------- config
 const HFOV = 48;                                   // horizontal field of view (deg): keeps the room framed on phones too
-const EXPOSURE_STOPS = 0.1;                        // match EXPOSURE in blender/blender_room.py
-const BAKED_TWEAK = { day: 1.0, night: 1.0 };      // multiply brightness per theme if a baked atlas looks too dark / bright
-const GRADE = { contrast: 1.08, saturation: 1.06 };
-const BLOOM = { strength: 0.22, radius: 0.55, threshold: 1.2 };
+const EXPOSURE_STOPS = -0.1;                       // match EXPOSURE in blender/blender_room.py
+const BAKED_TWEAK = { day: 1.8, night: 1.0 };      // multiply brightness per theme if a baked atlas looks too dark / bright
+const GRADE = { contrast: 1.14, saturation: 1.06 };
+const DAY_EXPOSURE = 0.5;                            // extra stops of exposure in day (light) mode only
+const DAY_CONTRAST = 1.0;                            // contrast in day mode (1 = none): contrast > 1 crushes dark rooms
+const BLOOM = { strength: 0.14, radius: 0.5, threshold: 1.3 };
 const ROOM_LIFT = 0.02;                            // moves the room up a little (fraction of the screen height)
+const ACCENT = '#9B6BFF';                          // violet, the accent of the room
+const ACCENT_GLOW = '#C4A6FF';                      // lighter tint for things that emit light
 const REDUCED_MOTION = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const LOW_POWER = matchMedia('(pointer: coarse)').matches || (navigator.hardwareConcurrency || 8) <= 4;
 
@@ -39,7 +44,8 @@ const mixColor = (a, b, t) => new THREE.Color(a).lerp(new THREE.Color(b), t);
 const DEFAULT_MANIFEST = {
   overview: { target: [0.2, 2, 0], camera: [19.9, 17.7, 19.7] },
   sections: {},
-  lights: { desk_lamp: [3.1, 2.2, -3.6], screen_glow: [0.9, 2.6, -2.8], matrix_glow: [0.9, 4.05, -3.5] },
+  network: null,
+  lights: { desk_lamp: [-2.35, 2.4, -3.25], screen_glow: [-1, 2.5, -3], reading_lamp: [-3.5, 1.5, -0.75], network: [0.6, 2.7, 0.4], robot: [0.95, 2.5, -2.8] },
   themes: {
     day: { sun_position: [-23.7, 18.5, -4.1], sun_color: [1, 0.98, 0.95] },
     night: { sun_position: [-24.6, 17.2, -3.4], sun_color: [0.6, 0.7, 1] },
@@ -50,13 +56,13 @@ const DEFAULT_MANIFEST = {
 // ---------------------------------------------------------------- shared state
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(28, 1, 1, 220);   // near/far kept tight: depth precision = no flicker on close surfaces
-let renderer, composer = null, bloomPass = null, controls, canvas;
+let renderer, composer = null, bloomPass = null, gradePass = null, controls, canvas;
 let manifest = DEFAULT_MANIFEST;
 let baked = false;
 let themeT = 1, themeTarget = 1;                    // 0 = day, 1 = night (animated)
 let tween = null, viewShift = 0, viewShiftTarget = 0, paused = false;
 let focusedKey = null, hoverKey = null;
-let terminal = null, matrix = null;
+let terminal = null, dashboard = null, robot = null, network = null;
 let cfg = {};
 const hot = {};                 // section -> { meshes: [], hover: 0, anchor: Vector3 }
 const hotMeshes = [];
@@ -122,7 +128,7 @@ function makeTerminal() {
 
   function draw() {
     ctx.fillStyle = '#0f0f0f'; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = '#ff5b14'; ctx.fillRect(28, 24, 22, 22);
+    ctx.fillStyle = ACCENT; ctx.fillRect(28, 24, 22, 22);
     ctx.fillStyle = '#8a8985'; ctx.font = '22px ui-monospace, Menlo, Consolas, monospace';
     ctx.fillText(title, 66, 43);
     ctx.fillStyle = '#2a2a2a'; ctx.fillRect(28, 62, W - 56, 2);
@@ -133,15 +139,15 @@ function makeTerminal() {
       const y = 112 + (i - shown) * 38;
       const src = lines[i];
       if (src.startsWith('$')) {
-        ctx.fillStyle = '#ff5b14'; ctx.fillText('$', 28, y);
+        ctx.fillStyle = ACCENT; ctx.fillText('$', 28, y);
         ctx.fillStyle = '#f3f2ee'; ctx.fillText(full.slice(1), 50, y);
       } else {
-        ctx.fillStyle = /^(\/\/|#)/.test(src) ? '#6f6e6a' : /(error|fail|panic)/i.test(src) ? '#ff5b14' : '#bdbcb7';
+        ctx.fillStyle = /^(\/\/|#)/.test(src) ? '#6f6e6a' : /(error|fail|panic)/i.test(src) ? '#e0876b' : '#bdbcb7';
         ctx.fillText(full, 28, y);
       }
       if (i === line && blink) {
         const off = src.startsWith('$') ? 22 : 0;
-        ctx.fillStyle = '#ff5b14';
+        ctx.fillStyle = ACCENT;
         ctx.fillRect(28 + off + ctx.measureText(src.startsWith('$') ? full.slice(1) : full).width + 6, y - 26, 16, 32);
       }
     }
@@ -165,97 +171,97 @@ function makeTerminal() {
   };
 }
 
-// ---------------------------------------------------------------- 16x16 LED matrix
-const FONT3x5 = {
-  A: '010101111101101', B: '110101110101110', C: '011100100100011', D: '110101101101110', E: '111100110100111',
-  F: '111100110100100', G: '011100101101011', H: '101101111101101', I: '111010010010111', J: '001001001101010',
-  K: '101101110101101', L: '100100100100111', M: '101111111101101', N: '110101101101101', O: '010101101101010',
-  P: '110101110100100', Q: '010101101111011', R: '110101110101101', S: '011100010001110', T: '111010010010010',
-  U: '101101101101111', V: '101101101101010', W: '101101111111101', X: '101101010101101', Y: '101101010010010',
-  Z: '111001010100111', 0: '111101101101111', 1: '010110010010111', 2: '110001010100111', 3: '110001010001110',
-  4: '101101111001001', 5: '111100110001110', 6: '011100111101111', 7: '111001010010010', 8: '111101111101111',
-  9: '111101111001110', ' ': '000000000000000', '.': '000000000000010', '-': '000000111000000', '!': '010010010000010',
-  '_': '000000000000111',
-};
-const SYMBOLS = [
-  ['001111100', '011111110', '111111111', '111111111', '111111111', '111111111', '111111111', '011111110', '001111100'],
-  ['000010000', '000111000', '000111000', '001111100', '001111100', '011111110', '011111110', '111111111', '111111111'],
-  ['111111111', '111111111', '111111111', '111111111', '111111111', '111111111', '111111111', '111111111', '111111111'],
-];
-
-function makeMatrix() {
-  const N = 16, P = 24, S = N * P;
-  const c = document.createElement('canvas'); c.width = c.height = S;
+// ---------------------------------------------------------------- second monitor: a "training run" dashboard (no maths, just a curve going down)
+function makeDashboard() {
+  const W = 1024, H = 594;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
   const ctx = c.getContext('2d');
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace; tex.flipY = false; tex.anisotropy = 8;
-  const text = String(cfg.matrixText || 'HELLO').toUpperCase();
-  const cols = [];
-  for (const chr of text) {
-    const g = FONT3x5[chr] || FONT3x5[' '];
-    for (let x = 0; x < 3; x++) { let v = 0; for (let y = 0; y < 5; y++) if (g[y * 3 + x] === '1') v |= 1 << y; cols.push(v); }
-    cols.push(0);
-  }
-  const grid = Array.from({ length: N }, () => new Array(N).fill(0));
-  const bars = new Array(8).fill(3);
-  let offset = N, step = 0, last = 0;
-  const t0 = performance.now();
+  const N = 70;
+  let loss = [], last = 0, step = 0, epoch = 1;
+  const mono = (px, w = '') => `${w} ${px}px ui-monospace, Menlo, Consolas, monospace`;
+  function lossAt(i) { return 0.12 + 0.78 * Math.exp(-i / 22) + (Math.random() - 0.5) * 0.05; }
+  function reset() { loss = []; step = 0; epoch++; }
 
-  function render() {
-    ctx.fillStyle = '#0b0b0b'; ctx.fillRect(0, 0, S, S);
-    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
-      ctx.beginPath(); ctx.arc(x * P + P / 2, y * P + P / 2, P * 0.33, 0, Math.PI * 2);
-      if (grid[y][x]) { ctx.shadowColor = '#ff5b14'; ctx.shadowBlur = 10; ctx.fillStyle = '#ff6a26'; }
-      else { ctx.shadowBlur = 0; ctx.fillStyle = '#26201c'; }
-      ctx.fill();
-    }
-    ctx.shadowBlur = 0;
+  function draw() {
+    ctx.fillStyle = '#0d0b16'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = ACCENT; ctx.fillRect(28, 24, 22, 22);
+    ctx.fillStyle = '#8a83a6'; ctx.font = mono(22);
+    ctx.fillText('TRAINING RUN', 66, 43); ctx.fillText('epoch ' + String(epoch).padStart(2, '0'), W - 190, 43);
+    ctx.fillStyle = '#241f3a'; ctx.fillRect(28, 62, W - 56, 2);
+    ctx.strokeStyle = '#241f3a'; ctx.lineWidth = 1;                              // chart frame
+    for (let g = 0; g < 5; g++) { ctx.beginPath(); ctx.moveTo(28, 110 + g * 70); ctx.lineTo(W - 28, 110 + g * 70); ctx.stroke(); }
+    ctx.strokeStyle = ACCENT; ctx.lineWidth = 4; ctx.shadowColor = ACCENT; ctx.shadowBlur = 12; ctx.beginPath();
+    loss.forEach((v, i) => { const x = 28 + (i / (N - 1)) * (W - 56), y = 110 + (1 - v) * 266; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.stroke(); ctx.shadowBlur = 0;
+    const pct = Math.min(1, loss.length / N);
+    ctx.fillStyle = '#8a83a6'; ctx.font = mono(20); ctx.fillText('loss', 28, 98);
+    ctx.fillStyle = '#e9e4ff'; ctx.font = mono(54, '600'); ctx.fillText((loss.length ? loss[loss.length - 1] : 0.9).toFixed(2), 28, 470);
+    ctx.fillStyle = '#8a83a6'; ctx.font = mono(20); ctx.fillText('progress', 330, 440);
+    ctx.fillStyle = '#1b1730'; ctx.fillRect(330, 458, 400, 16);
+    ctx.fillStyle = ACCENT; ctx.fillRect(330, 458, 400 * pct, 16);
+    for (let i = 0; i < 12; i++) { ctx.fillStyle = i / 12 < pct ? ACCENT_GLOW : '#1b1730'; ctx.fillRect(28 + i * 36, 520, 26, 36); }   // tiny "gpu" blocks
     tex.needsUpdate = true;
-  }
-  function frame(mode) {
-    for (const row of grid) row.fill(0);
-    if (mode === 0) {
-      for (let i = 0; i < cols.length; i++) {
-        const x = Math.floor(offset) + i;
-        if (x < 0 || x >= N) continue;
-        for (let y = 0; y < 5; y++) if (cols[i] & (1 << y)) grid[6 + y][x] = 1;
-      }
-      offset -= 0.5;
-      if (offset < -cols.length) offset = N;
-    } else if (mode === 1) {
-      for (let b = 0; b < 8; b++) {
-        bars[b] = Math.max(1, Math.min(15, bars[b] + Math.round((Math.random() - 0.5) * 6)));
-        for (let h = 0; h < bars[b]; h++) { grid[15 - h][b * 2] = 1; grid[15 - h][b * 2 + 1] = 1; }
-      }
-    } else {
-      const sym = SYMBOLS[Math.floor(step / 8) % SYMBOLS.length];
-      for (let y = 0; y < 9; y++) for (let x = 0; x < 9; x++) if (sym[y][x] === '1') grid[3 + y][3 + x] = 1;
-    }
   }
   return {
     texture: tex,
     update(now) {
-      if (now - last < (REDUCED_MOTION ? 400 : 100)) return;
-      last = now; step += 1;
-      frame(Math.floor((now - t0) / 7000) % 3);
-      render();
+      if (now - last < (REDUCED_MOTION ? 700 : 150)) return;
+      last = now;
+      loss.push(lossAt(step++));
+      if (loss.length > N) reset();
+      draw();
+    },
+  };
+}
+
+// ---------------------------------------------------------------- the desk robot's screen face (contact)
+function makeRobotFace() {
+  const W = 512, H = 352;
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const ctx = c.getContext('2d');
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace; tex.flipY = false; tex.anisotropy = 8;
+  const text = String(cfg.robotText || 'HELLO!').toUpperCase();
+  let last = 0, t = 0, blink = 0, lookX = 0, lookTarget = 0, nextLook = 2;
+  function draw() {
+    ctx.fillStyle = '#0c0a18'; ctx.fillRect(0, 0, W, H);
+    const open = blink > 0 ? 0.1 : 1;
+    ctx.fillStyle = ACCENT; ctx.shadowColor = ACCENT; ctx.shadowBlur = 24;
+    for (const ex of [150, 362]) {                                           // two eyes
+      const h = 120 * open, w = 90;
+      ctx.beginPath(); ctx.roundRect(ex - w / 2 + lookX * 22, 110 - h / 2, w, Math.max(h, 8), 28); ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = ACCENT; ctx.lineWidth = 10; ctx.lineCap = 'round'; ctx.beginPath();   // smile
+    ctx.arc(256 + lookX * 10, 190, 60, 0.25, Math.PI - 0.25); ctx.stroke();
+    ctx.fillStyle = '#8a83a6'; ctx.font = '600 30px ui-monospace, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center'; ctx.fillText((Math.floor(t * 1.4) % 2 ? text + ' _' : text), 256, 316); ctx.textAlign = 'left';
+    tex.needsUpdate = true;
+  }
+  return {
+    texture: tex,
+    update(now) {
+      if (now - last < (REDUCED_MOTION ? 700 : 70)) return;
+      const dt = (now - last) / 1000; last = now; t += dt; nextLook -= dt;
+      blink = blink > 0 ? blink - dt : (Math.random() < 0.025 ? 0.14 : 0);
+      if (nextLook < 0) { lookTarget = [-1, 0, 1, 0][Math.floor(Math.random() * 4)]; nextLook = 1.5 + Math.random() * 2.5; }
+      lookX += (lookTarget - lookX) * 0.25;
+      draw();
     },
   };
 }
 
 // ---------------------------------------------------------------- materials
-const SCREEN_MATS = new Set(['screen_tex', 'matrix_tex']);
+const SCREEN_MATS = new Set(['screen_tex', 'screen_dash', 'screen_robot']);
 
 function styleScreen(m) {
-  if (m.name === 'screen_tex') {
-    terminal = terminal || makeTerminal();
-    m.color.set(0x000000); m.emissive.set(0xffffff); m.emissiveMap = terminal.texture;
-    m.userData.emissive = { day: 0.9, night: 1.7 };
-  } else {
-    matrix = matrix || makeMatrix();
-    m.color.set(0x000000); m.emissive.set(0xffffff); m.emissiveMap = matrix.texture;
-    m.userData.emissive = { day: 1.0, night: 2.2 };
-  }
+  let maker;
+  if (m.name === 'screen_tex') { terminal = terminal || makeTerminal(); maker = terminal; m.userData.emissive = { day: 0.9, night: 1.7 }; }
+  else if (m.name === 'screen_dash') { dashboard = dashboard || makeDashboard(); maker = dashboard; m.userData.emissive = { day: 0.9, night: 1.7 }; }
+  else { robot = robot || makeRobotFace(); maker = robot; m.userData.emissive = { day: 1.0, night: 1.9 }; }
+  m.color.set(0x000000); m.emissive.set(0xffffff); m.emissiveMap = maker.texture;
   m.userData.noHighlight = true;
   m.envMapIntensity = 0;
   m.polygonOffset = true;                // screens are decals on their housing: pull them slightly towards the camera
@@ -263,19 +269,18 @@ function styleScreen(m) {
   m.polygonOffsetUnits = -2;
 }
 
-function styleLiveMaterial(m) {          // live (unbaked) preview only: rebuild the look from the material name
+function styleLiveMaterial(m) {          // live (unbaked) preview only: base colours come from the glTF, set the finish + glow by name
   const n = m.name;
-  if (n === 'wall_L' || n === 'wall_R') { m.map = makeWall(); m.color.set(0xffffff); m.roughness = 0.92; m.metalness = 0; }
-  else if (n === 'tile') { m.map = makeTile(); m.color.set(0xffffff); m.roughness = 0.5; m.metalness = 0; m.userData.env = 0.4; }
-  else if (['white', 'grey_l', 'grey_m', 'pot'].includes(n)) { m.roughness = 0.38; m.metalness = 0; m.userData.env = 0.6; }
-  else if (n === 'black' || n === 'glass_dark') { m.roughness = 0.35; m.metalness = 0; m.userData.env = 0.8; }
-  else if (n === 'rubber') { m.roughness = 0.9; m.metalness = 0; }
-  else if (n === 'accent' || n === 'accent_d') { m.roughness = 0.5; m.metalness = 0; m.userData.env = 0.5; }
-  else if (n === 'alu') { m.metalness = 0.9; m.roughness = 0.3; m.userData.env = 1.0; }
-  else if (n === 'lcd') { m.color.set(0x222a22); m.emissive.set(0xcfe0cc); m.userData.noHighlight = true; m.userData.emissive = { day: 0.8, night: 1.8 }; }
-  else if (n === 'lamp_emit') { m.color.set(0x222222); m.emissive.set(0xfff3e0); m.userData.noHighlight = true; m.userData.emissive = { day: 0.7, night: 2.6 }; }
-  else if (n === 'led_green') { m.color.set(0x113322); m.emissive.set(0x58ff9a); m.userData.noHighlight = true; m.userData.emissive = { day: 1.6, night: 2.6 }; }
-  else if (n === 'led_accent') { m.color.set(0x331100); m.emissive.set(0xff5b14); m.userData.noHighlight = true; m.userData.emissive = { day: 1.6, night: 2.8 }; }
+  const glow = (hex, day, night, base = 0x101010) => { m.color.set(base); m.emissive.set(hex); m.userData.noHighlight = true; m.userData.emissive = { day, night }; };
+  if (n === 'neon_violet' || n === 'led_violet') glow(0xc4a6ff, 1.5, 3.0);
+  else if (n === 'net_node') glow(0xe4d6ff, 2.0, 3.5);
+  else if (n === 'net_link') glow(0x9b6bff, 1.0, 2.0);
+  else if (n.startsWith('ckpt')) glow(0xc4a6ff, 1.2, 2.5);
+  else if (n === 'led_warm') glow(0xffb45e, 0.8, 3.0);
+  else if (n === 'paper_lamp') glow(0xffc27a, 0.6, 2.0, 0x403020);
+  else if (n.startsWith('wood') || n.startsWith('floor')) { m.roughness = 0.55; m.metalness = 0; }
+  else if (n === 'metal') { m.metalness = 0.8; m.roughness = 0.4; m.userData.env = 0.8; }
+  else { m.roughness = Math.max(m.roughness, 0.6); m.metalness = 0; }
 }
 
 function makeBakedMaterial(dayTex) {
@@ -306,10 +311,11 @@ sun.shadow.radius = 2.5;
 const hemi = new THREE.HemisphereLight(0xffffff, 0x9a978f, 0.65);
 const lamp = new THREE.PointLight(0xffd0a0, 0, 9, 2);
 const glow = new THREE.PointLight(0xdfe6f5, 0, 7, 2);
-const orange = new THREE.PointLight(0xff5b14, 0, 7, 2);
+const accentLight = new THREE.PointLight(0x9b6bff, 0, 9, 2);       // the neural network glow
+const lantern = new THREE.PointLight(0xffb870, 0, 10, 2);          // reading lamp
 const LIVE = {
-  day: { sun: 3.2, hemi: 0.7, lamp: 0, glow: 2, orange: 0, hemiSky: 0xffffff, hemiGround: 0x9a978f },
-  night: { sun: 0.45, hemi: 0.12, lamp: 22, glow: 14, orange: 16, hemiSky: 0x2c3350, hemiGround: 0x101010 },
+  day: { sun: 0.0, hemi: 0.2, lamp: 26, glow: 5, accentLight: 8, lantern: 24, hemiSky: 0xffd9b0, hemiGround: 0x2a1f18 },
+  night: { sun: 0.0, hemi: 0.05, lamp: 10, glow: 9, accentLight: 20, lantern: 8, hemiSky: 0x2b2466, hemiGround: 0x0c0a14 },
 };
 
 function makeGround() {
@@ -320,6 +326,7 @@ function makeGround() {
     g.addColorStop(0, 'rgba(0,0,0,0.55)'); g.addColorStop(0.6, 'rgba(0,0,0,0.25)'); g.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = g; ctx.fillRect(0, 0, 256, 256);
     const m = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, opacity: 0.5 }));
+    m.material.fog = false;
     m.rotation.x = -Math.PI / 2; m.position.set(0.2, -0.52, 0.2); m.scale.set(14.5, 14.5, 1);
     return m;
   }
@@ -380,7 +387,7 @@ async function loadAll(base, onProgress) {
       }
       o.material = bakedBySection[o.userData.section] || bakedShared;
     });
-    sun.visible = hemi.visible = lamp.visible = glow.visible = orange.visible = false;
+    sun.visible = hemi.visible = lamp.visible = glow.visible = accentLight.visible = lantern.visible = false;
     renderer.shadowMap.enabled = false;
   } else {
     const seen = new Set();
@@ -403,13 +410,15 @@ async function loadAll(base, onProgress) {
   }
 
   scene.add(root);
-  scene.add(sun, sun.target, hemi, lamp, glow, orange);
+  if (manifest.network) network = createNetwork({ scene, data: manifest.network });
+  scene.add(sun, sun.target, hemi, lamp, glow, accentLight, lantern);
   scene.add(makeGround());
 
   for (const [k, s] of Object.entries(manifest.sections)) if (hot[k]) hot[k].anchor.copy(v3(s.anchor));
   lamp.position.copy(v3(manifest.lights.desk_lamp));
   glow.position.copy(v3(manifest.lights.screen_glow));
-  orange.position.copy(v3(manifest.lights.matrix_glow || [0.9, 4.05, -3.5]));
+  accentLight.position.copy(v3(manifest.lights.network || [0.6, 2.7, 0.4]));
+  lantern.position.copy(v3(manifest.lights.reading_lamp || [-3.5, 1.5, -0.75]));
   renderer.shadowMap.needsUpdate = true;
   onProgress(1);
 }
@@ -418,7 +427,8 @@ async function loadAll(base, onProgress) {
 function applyThemeFrame() {
   const t = themeT;
   const d = manifest.themes.day, n = manifest.themes.night;
-  renderer.toneMappingExposure = Math.pow(2, EXPOSURE_STOPS);
+  renderer.toneMappingExposure = Math.pow(2, EXPOSURE_STOPS + DAY_EXPOSURE * (1 - t));
+  if (gradePass) gradePass.uniforms.contrast.value = lerp(DAY_CONTRAST, GRADE.contrast, t);
 
   if (baked) {
     bakeUniforms.uMix.value = t;
@@ -439,7 +449,8 @@ function applyThemeFrame() {
     hemi.groundColor.copy(mixColor(L.day.hemiGround, L.night.hemiGround, t));
     lamp.intensity = lerp(L.day.lamp, L.night.lamp, t);
     glow.intensity = lerp(L.day.glow, L.night.glow, t);
-    orange.intensity = lerp(L.day.orange, L.night.orange, t);
+    accentLight.intensity = lerp(L.day.accentLight, L.night.accentLight, t);
+    lantern.intensity = lerp(L.day.lantern, L.night.lantern, t);
     if (Math.abs(t - shadowT) > 0.0005) { renderer.shadowMap.needsUpdate = true; shadowT = t; }
   }
   for (const m of liveMats) {
@@ -503,13 +514,14 @@ export async function startRoom(opts) {
     bloomPass = new UnrealBloomPass(new THREE.Vector2(1, 1), BLOOM.strength, BLOOM.radius, BLOOM.threshold);
     composer.addPass(bloomPass);
     composer.addPass(new OutputPass());
-    composer.addPass(new ShaderPass({
+    gradePass = new ShaderPass({
       uniforms: { tDiffuse: { value: null }, contrast: { value: GRADE.contrast }, saturation: { value: GRADE.saturation } },
       vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
       fragmentShader: `uniform sampler2D tDiffuse; uniform float contrast; uniform float saturation; varying vec2 vUv;
         void main(){ vec4 c = texture2D(tDiffuse, vUv); float l = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
           c.rgb = mix(vec3(l), c.rgb, saturation); c.rgb = (c.rgb - 0.5) * contrast + 0.5; gl_FragColor = c; }`,
-    }));
+    });
+    composer.addPass(gradePass);
   }
   scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture;   // live mode: reflections on metals
 
@@ -582,7 +594,9 @@ export async function startRoom(opts) {
     }
     applyThemeFrame();
     if (terminal) terminal.update(now);
-    if (matrix) matrix.update(now);
+    if (dashboard) dashboard.update(now);
+    if (robot) robot.update(now);
+    if (network) network.update(dt, now, themeT);
 
     onFrame((key) => {                                   // screen position of a hotspot anchor (CSS px)
       const hs = hot[key];
@@ -600,6 +614,7 @@ export async function startRoom(opts) {
     baked,
     sections: () => Object.keys(hot),
     focus(key) {
+      if (network && hot[key]) network.fire(hot[key].anchor);
       const s = manifest.sections[key];
       focusedKey = key;
       if (s) moveCamera(v3(s.camera), v3(s.target));

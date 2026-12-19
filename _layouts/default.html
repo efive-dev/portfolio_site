@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="night">
+<html lang="en" data-theme="night" data-palette="{{ site.palette | default: 'violet' }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -16,6 +16,12 @@
       var t = null;
       try { t = localStorage.getItem('theme'); } catch (e) {}
       d.setAttribute('data-theme', t === 'day' ? 'day' : 'night');
+      try {                                              /* ?palette=violet|neon|bay|indigo|teal|orange to preview a gradient */
+        var q = new URLSearchParams(location.search).get('palette');
+        if (q && ['violet', 'neon', 'bay', 'indigo', 'teal', 'orange'].indexOf(q) > -1) d.setAttribute('data-palette', q);
+      } catch (e) {}
+      var m = document.querySelector('meta[name="theme-color"]');
+      if (m) m.setAttribute('content', t === 'day' ? '#efece5' : '#000000');
     })();
   </script>
 </head>

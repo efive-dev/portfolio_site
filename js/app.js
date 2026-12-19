@@ -251,7 +251,7 @@ function bindUI() {
   try {
     room = await startRoom({
       canvas: $('#scene'), base, theme: themeName(),
-      terminal: cfg.terminal, terminalTitle: cfg.terminalTitle, matrixText: cfg.matrixText,
+      terminal: cfg.terminal, terminalTitle: cfg.terminalTitle, robotText: cfg.robotText,
       onProgress: (p) => { bar.style.width = `${Math.round(5 + p * 95)}%`; },
       onHover, onPick: (roomKey) => go(SITE_KEY[roomKey]), onFrame,
     });
